@@ -95,6 +95,10 @@ class CameraEngine {
     private Recording recording;
     private Camera camera;
     private boolean binding;
+    /** Whether the inner finder gets its own camera surface. Quest 3's HAL
+     *  rejects two Preview surfaces + ImageCapture, so it falls back to one
+     *  full-screen preview and the activity hides the inner surface. */
+    boolean dualPreview = true;
     private static final long FOCUS_PUSH_MS = 45;
     private long lastFocusPushAt;
     private float lastPushedDiopters = Float.NaN;
@@ -153,6 +157,7 @@ class CameraEngine {
                 provider = future.get();
                 bind();
             } catch (Exception e) {
+                android.util.Log.e("VRCamError", "start/bind failed", e);
                 cb.onError("相机初始化失败: " + e.getMessage());
             }
         }, ContextCompat.getMainExecutor(ctx));
@@ -239,6 +244,8 @@ class CameraEngine {
             return true;
         }
         long bindStart = SystemClock.uptimeMillis();
+        android.util.Log.i("VRCamBind", "bind() enter video=" + CamState.videoMode
+                + " lens=" + CamState.lensFacing);
         binding = true;
         provider.unbindAll();
 
@@ -289,11 +296,26 @@ class CameraEngine {
                 // inner finder falls back to showing the background preview
                 // through it while recording mode is active.
                 camera = provider.bindToLifecycle(owner, sel, preview, videoCapture);
+                dualPreview = false;
             } else {
-                camera = provider.bindToLifecycle(owner, sel, preview, finderPreview, capture);
+                try {
+                    camera = provider.bindToLifecycle(owner, sel, preview, finderPreview, capture);
+                    dualPreview = true;
+                } catch (Exception dual) {
+                    // Quest 3 (and other external/virtual HALs) do not support
+                    // two preview streams plus still capture. Retry with the
+                    // single canonical Preview + ImageCapture combination.
+                    android.util.Log.w("VRCamBind",
+                            "dual-surface bind failed, retrying single-surface", dual);
+                    provider.unbindAll();
+                    camera = provider.bindToLifecycle(owner, sel, preview, capture);
+                    dualPreview = false;
+                }
             }
         } catch (Exception e) {
             binding = false;
+            dualPreview = false;
+            android.util.Log.e("VRCamError", "bindToLifecycle failed", e);
             cb.onError("相机设置无法应用: " + e.getClass().getSimpleName() + " | "
                     + (e.getMessage() == null ? "" : e.getMessage()));
             return false;

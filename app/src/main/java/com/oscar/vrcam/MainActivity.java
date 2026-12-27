@@ -252,12 +252,14 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
         }
     }
 
-    /** Video recording cannot share the session with a second preview surface
-     *  on this phone, so the inner window shows the background preview
-     *  through it while video mode is active. */
+    /** Video mode and single-surface HAL fallbacks cannot feed the inner
+     *  finder surface, so it hides and the background preview shows through
+     *  the HUD cutout instead. */
     private void syncFinderSurface() {
         if (finderView != null) {
-            finderView.setAlpha(CamState.videoMode ? 0f : 1f);
+            boolean inner = !CamState.videoMode
+                    && engine != null && engine.dualPreview;
+            finderView.setAlpha(inner ? 1f : 0f);
         }
     }
 
@@ -303,6 +305,7 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
 
             @Override
             public void onError(String msg) {
+                android.util.Log.e("VRCamError", msg);
                 capturing = false;
                 CamState.recording = false;
                 toast(msg);
