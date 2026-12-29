@@ -1,4 +1,4 @@
-package com.oscar.vrcam;
+package com.oscar.vrcam.legacy;
 
 import android.graphics.Canvas;
 import android.graphics.Paint;

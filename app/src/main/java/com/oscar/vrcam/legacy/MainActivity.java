@@ -1,4 +1,4 @@
-package com.oscar.vrcam;
+package com.oscar.vrcam.legacy;
 
 import android.Manifest;
 import android.app.Activity;
@@ -7,6 +7,7 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.RectF;
 import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.media.SoundPool;
 import android.net.Uri;
 import android.os.Build;
@@ -23,26 +24,14 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.Toast;
 
-import androidx.camera.view.PreviewView;
-import androidx.lifecycle.Lifecycle;
-import androidx.lifecycle.LifecycleOwner;
-import androidx.lifecycle.LifecycleRegistry;
-
-public class MainActivity extends Activity implements HudView.Listener, LifecycleOwner {
-
-    private final LifecycleRegistry lifecycleRegistry = new LifecycleRegistry(this);
-
-    @Override
-    public Lifecycle getLifecycle() {
-        return lifecycleRegistry;
-    }
+public class MainActivity extends Activity implements HudView.Listener {
 
     private static final int REQ_CAM = 11;
     private static final int REQ_MIC = 12;
     private static final int REQ_LUT = 13;
 
-    private PreviewView previewView;
-    private PreviewView finderView;
+    private CameraPreviewView previewView;
+    private CameraPreviewView finderView;
     private ImageView frozen;
     private boolean focusRebindQueued;
     private long lastLiveFocusAt;
@@ -61,15 +50,33 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
     private int tickId = -1;
 
     private void initSounds() {
-        AudioAttributes attrs = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build();
-        sfx = new SoundPool.Builder().setMaxStreams(2).setAudioAttributes(attrs).build();
-        sfx.setOnLoadCompleteListener((pool, sampleId, status) ->
-                android.util.Log.i("VRCamSfx", "loaded id=" + sampleId + " status=" + status));
+        if (Build.VERSION.SDK_INT >= 21) {
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build();
+            sfx = new SoundPool.Builder().setMaxStreams(2).setAudioAttributes(attrs).build();
+            sfx.setOnLoadCompleteListener((pool, sampleId, status) ->
+                    android.util.Log.i("VRCamSfx", "loaded id=" + sampleId + " status=" + status));
+        } else {
+            sfx = new SoundPool(2, AudioManager.STREAM_SYSTEM, 0);
+        }
         shutterId = sfx.load(this, R.raw.shutter, 1);
         tickId = sfx.load(this, R.raw.tick, 1);
+    }
+
+    private boolean hasPermission(String perm) {
+        return checkCallingOrSelfPermission(perm) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestPermissionCompat(String[] perms, int code) {
+        if (Build.VERSION.SDK_INT >= 23) {
+            requestPermissions(perms, code);
+        } else if (code == REQ_CAM) {
+            startEngine();
+        } else if (code == REQ_MIC) {
+            CamState.audioGranted = true;
+        }
     }
 
     private void play(int id) {
@@ -87,7 +94,6 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         goImmersive();
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE);
 
         // Always open on the rear camera; never inherit a test/flip state.
         CamState.lensFacing = 0;
@@ -95,33 +101,33 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
         CamState.zoomNorm = CamState.ZOOM_BASE;
         CamState.videoMode = false;
         CamState.recording = false;
-        CamState.audioGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                == PackageManager.PERMISSION_GRANTED;
+        CamState.audioGranted = hasPermission(Manifest.permission.RECORD_AUDIO);
 
         initSounds();
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
 
-        previewView = new PreviewView(this);
-        previewView.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
+        previewView = new CameraPreviewView(this);
         previewView.setScaleType(CamState.fillPreview
-                ? PreviewView.ScaleType.FILL_CENTER : PreviewView.ScaleType.FIT_CENTER);
+                ? CameraPreviewView.ScaleType.FILL_CENTER : CameraPreviewView.ScaleType.FIT_CENTER);
         root.addView(previewView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // A second, independent camera surface lives inside the viewfinder.
-        // The background preview remains visible outside the bezel.
-        finderView = new PreviewView(this);
-        finderView.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
-        finderView.setScaleType(PreviewView.ScaleType.FILL_CENTER);
-        finderView.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View view, android.graphics.Outline outline) {
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), finderRadius);
-            }
-        });
-        finderView.setClipToOutline(true);
+        // Inner finder surface: Camera1 can only feed one SurfaceTexture, so
+        // syncFinderSurface() hides this and the background shows through the
+        // HUD's transparent viewfinder cutout instead.
+        finderView = new CameraPreviewView(this);
+        finderView.setScaleType(CameraPreviewView.ScaleType.FILL_CENTER);
+        if (Build.VERSION.SDK_INT >= 21) {
+            finderView.setOutlineProvider(new ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, android.graphics.Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), finderRadius);
+                }
+            });
+            finderView.setClipToOutline(true);
+        }
         root.addView(finderView, new FrameLayout.LayoutParams(1, 1));
 
         // A frozen last frame sits above both surfaces: the manual-focus slider
@@ -207,10 +213,10 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
 
         LutStore.refresh(this);
 
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+        if (hasPermission(Manifest.permission.CAMERA)) {
             startEngine();
         } else {
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAM);
+            requestPermissionCompat(new String[]{Manifest.permission.CAMERA}, REQ_CAM);
         }
     }
 
@@ -232,7 +238,9 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
         }
         if (finderRadius != radius) {
             finderRadius = radius;
-            finderView.invalidateOutline();
+            if (Build.VERSION.SDK_INT >= 21) {
+                finderView.invalidateOutline();
+            }
         }
     }
 
@@ -268,7 +276,7 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
             return;
         }
         started = true;
-        engine = new CameraEngine(this, this, previewView, finderView, new CameraEngine.Callback() {
+        engine = new CameraEngine(this, previewView, finderView, new CameraEngine.Callback() {
             @Override
             public void onReady() {
                 syncFinderSurface();
@@ -436,10 +444,10 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
             return;
         }
         if (!CamState.audioGranted) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
                 CamState.audioGranted = true;
             } else {
-                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                requestPermissionCompat(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             }
         }
         if (engine.startRecording()) {
@@ -558,8 +566,8 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
                 break;
             case 3:
                 CamState.fillPreview = !CamState.fillPreview;
-                PreviewView.ScaleType scale = CamState.fillPreview
-                        ? PreviewView.ScaleType.FILL_CENTER : PreviewView.ScaleType.FIT_CENTER;
+                CameraPreviewView.ScaleType scale = CamState.fillPreview
+                        ? CameraPreviewView.ScaleType.FILL_CENTER : CameraPreviewView.ScaleType.FIT_CENTER;
                 previewView.setScaleType(scale);
                 finderView.setScaleType(scale);
                 toast(CamState.fillPreview ? "画面铺满" : "画面完整");
@@ -639,7 +647,7 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
 
     @Override
     public void onLut() {
-        // Anything dropped into Android/data/com.oscar.vrcam/files/LUTs is
+        // Anything dropped into Android/data/com.oscar.vrcam.legacy/files/LUTs is
         // picked up automatically, so a whole pack can be added in one go.
         new Thread(() -> {
             final int added = LutStore.importFolder(this);
@@ -890,7 +898,6 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
     @Override
     protected void onStart() {
         super.onStart();
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START);
     }
 
     @Override
@@ -899,26 +906,22 @@ public class MainActivity extends Activity implements HudView.Listener, Lifecycl
         if (CamState.recording && engine != null) {
             engine.stopRecording();
         }
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP);
         super.onStop();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME);
         goImmersive();
     }
 
     @Override
     protected void onPause() {
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE);
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY);
         super.onDestroy();
         if (engine != null) {
             engine.release();

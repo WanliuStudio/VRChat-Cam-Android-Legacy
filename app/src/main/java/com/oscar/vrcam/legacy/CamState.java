@@ -1,4 +1,4 @@
-package com.oscar.vrcam;
+package com.oscar.vrcam.legacy;
 
 /** Survives configuration changes (rotation lock toggle) without a bundle. */
 final class CamState {
